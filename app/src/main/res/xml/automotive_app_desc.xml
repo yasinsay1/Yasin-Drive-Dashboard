@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<automotiveApp>
-    <uses name="service" />
-    <uses name="projection" />
+<!-- "service" and "projection" belong to the unofficial SDK, so lint does not know them. -->
+<automotiveApp xmlns:tools="http://schemas.android.com/tools">
+    <uses
+        name="service"
+        tools:ignore="InvalidUsesTagAttribute" />
+    <uses
+        name="projection"
+        tools:ignore="InvalidUsesTagAttribute" />
 </automotiveApp>
