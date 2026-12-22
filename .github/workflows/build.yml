@@ -19,13 +19,30 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.14.3'
+      - name: Download the unofficial Android Auto SDK (pinned and verified)
+        run: |
+          mkdir -p app/libs
+          curl -fsSL -o app/libs/aauto.aar \
+            https://raw.githubusercontent.com/AndreyPavlenko/Fermata/e9a0328a5200521802d734a098b8758a7b9ad784/fermata/lib/auto/aauto.aar
+          echo "99337c3b591ac9670c12b508da38886aedba61dd494f39f5f166f02580ec584b  app/libs/aauto.aar" | sha256sum -c
       - name: Build and lint
         run: gradle --no-daemon :app:assembleDebug :app:lintDebug
       - name: Show APK permissions
         run: |
           aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -1)
           "$aapt2" dump permissions app/build/outputs/apk/debug/app-debug.apk
+      # The APK embeds an SDK with unclear redistribution rights, so it is only
+      # published from a private repository. Checked at run time so a re-run picks up the change.
+      - name: Check repository visibility
+        id: repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          private=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)
+          echo "private=$private" >> "$GITHUB_OUTPUT"
+          [ "$private" = true ] || echo "::notice::Repository is public, APK not uploaded. Make it private and re-run."
       - uses: actions/upload-artifact@v4
+        if: steps.repo.outputs.private == 'true'
         with:
           name: yasin-drive-dashboard-test
           path: app/build/outputs/apk/debug/app-debug.apk
