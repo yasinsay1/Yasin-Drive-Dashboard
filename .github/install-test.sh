@@ -13,3 +13,6 @@ run reset adb uninstall com.yasincarplay.dashboard
 run old-1.0 adb install -r apk/prev/app-debug.apk
 run over-old-1.0 adb install -r apk/new/app-debug.apk
 run list adb shell pm list packages yasincarplay
+run update adb uninstall $N
+run update adb install -r apk/before/app-debug.apk
+run update adb install -r apk/new/app-debug.apk
