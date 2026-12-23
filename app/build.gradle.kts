@@ -15,6 +15,14 @@ android {
         versionName = "1.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+    signingConfigs {
+        // Name the key file explicitly: on CI runners the plugin's default location is a
+        // different directory, so it would create a new random key on every build.
+        getByName("debug") {
+            val key = file("${System.getProperty("user.home")}/.android/debug.keystore")
+            if (key.exists()) storeFile = key
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
