@@ -11,8 +11,8 @@ android {
         applicationId = "com.yasincarplay.drive"
         minSdk = 28
         targetSdk = 36
-        versionCode = 11
-        versionName = "1.0.1"
+        versionCode = 21
+        versionName = "2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {
@@ -36,6 +36,9 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.8.0")
     implementation("androidx.media3:media3-exoplayer-hls:1.8.0")
     implementation("androidx.media3:media3-session:1.8.0")
+    implementation("androidx.media3:media3-datasource:1.8.0")
+
+    implementation("androidx.car.app:app:1.7.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

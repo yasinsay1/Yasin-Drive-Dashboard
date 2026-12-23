@@ -34,12 +34,14 @@ private class Enough : SAXException()
 /** Returns the feed title and up to [limit] playable episodes. */
 fun parseFeed(input: InputStream, limit: Int = 50): Pair<String, List<Track>> {
     var feedTitle = ""
+    var feedArt = ""
     val episodes = mutableListOf<Track>()
     val handler = object : DefaultHandler() {
         var inItem = false
         var title = ""
         var audio = ""
         var date = ""
+        var art = ""
         val text = StringBuilder()
 
         override fun startElement(uri: String?, localName: String?, qName: String, attributes: Attributes) {
@@ -49,6 +51,10 @@ fun parseFeed(input: InputStream, limit: Int = 50): Pair<String, List<Track>> {
                 title = ""
                 audio = ""
                 date = ""
+                art = ""
+            } else if (qName == "itunes:image") {
+                val href = attributes.getValue("href").orEmpty()
+                if (inItem) art = href else feedArt = href
             } else if (inItem && qName == "enclosure") {
                 audio = attributes.getValue("url").orEmpty()
             }
@@ -67,7 +73,7 @@ fun parseFeed(input: InputStream, limit: Int = 50): Pair<String, List<Track>> {
                 qName == "pubDate" && inItem -> date = value.take(16)
                 qName == "item" -> {
                     inItem = false
-                    if (audio.isNotBlank()) episodes += Track("pod:$audio", title.ifEmpty { audio }, date, audio)
+                    if (audio.isNotBlank()) episodes += Track("pod:$audio", title.ifEmpty { audio }, date, audio, art.ifEmpty { feedArt })
                     if (episodes.size >= limit) throw Enough()
                 }
             }

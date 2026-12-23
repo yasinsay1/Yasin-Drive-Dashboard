@@ -29,6 +29,17 @@
             android:name="com.google.android.gms.car.application"
             android:resource="@xml/automotive_app_desc" />
 
+        <!-- Red accent for the screens Android Auto draws for this app. -->
+        <meta-data
+            android:name="com.google.android.gms.car.application.theme"
+            android:resource="@style/CarTheme" />
+
+        <!-- Exported so the car can read station logos and podcast covers; read only. -->
+        <provider
+            android:name=".ArtworkProvider"
+            android:authorities="com.yasincarplay.drive.art"
+            android:exported="true" />
+
         <activity
             android:name=".DashboardActivity"
             android:launchMode="singleTop"
@@ -48,12 +59,23 @@
         <service
             android:name=".PlaybackService"
             android:exported="true"
+            android:icon="@drawable/ic_launcher"
+            android:label="@string/app_name"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
+
+        <!-- Lets a headset or car "play" button resume the last station after the app was closed. -->
+        <receiver
+            android:name="androidx.media3.session.MediaButtonReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
 
         <!-- Only used to read and control Spotify / YouTube Music sessions; needs user opt-in. -->
         <service
