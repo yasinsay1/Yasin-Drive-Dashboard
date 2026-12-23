@@ -69,7 +69,7 @@ class DashboardActivity : Activity() {
         val detail: String,
         val open: () -> Unit,
         val star: (() -> Unit)? = null,
-        val starred: Boolean = false
+        val starred: () -> Boolean = { false }
     )
 
     private lateinit var store: Store
@@ -452,8 +452,8 @@ class DashboardActivity : Activity() {
             }
             (view.getChildAt(1) as ImageButton).apply {
                 visibility = if (row.star == null) View.GONE else View.VISIBLE
-                setImageResource(if (row.starred) R.drawable.ic_star else R.drawable.ic_star_outline)
-                imageTintList = ColorStateList.valueOf(if (row.starred) Cockpit.red else Cockpit.metal)
+                setImageResource(if (row.starred()) R.drawable.ic_star else R.drawable.ic_star_outline)
+                imageTintList = ColorStateList.valueOf(if (row.starred()) Cockpit.red else Cockpit.metal)
                 setOnClickListener { row.star?.invoke() }
             }
             return view
@@ -500,7 +500,7 @@ class DashboardActivity : Activity() {
         Row(track.title, track.subtitle, { play(tracks, index) }, {
             store.toggleFavorite(track)
             changed()
-        }, store.isFavorite(track))
+        }, { store.isFavorite(track) })
     }
 
     private fun showTracks(title: String, hint: String, tracks: List<Track>) {
@@ -542,7 +542,7 @@ class DashboardActivity : Activity() {
         Row(podcast.title, "", { showEpisodes(podcast) }, {
             toast(if (store.togglePodcast(podcast)) "Abone olundu" else "Abonelik kaldırıldı")
             changed()
-        }, store.podcasts().any { it.feedUrl == podcast.feedUrl })
+        }, { store.podcasts().any { it.feedUrl == podcast.feedUrl } })
     }
 
     private fun showPodcastResults(title: String, hint: String, podcasts: List<Podcast>) {
@@ -697,7 +697,7 @@ class DashboardActivity : Activity() {
         if (track == null) return toast("Önce bir yayın seçin")
         store.toggleFavorite(track)
         toast(if (store.isFavorite(track)) "Favorilere eklendi" else "Favorilerden çıkarıldı")
-        if (heading.text == "Favoriler") showFavorites()
+        if (heading.text == "Favoriler") showFavorites() else adapter.notifyDataSetChanged()
         refreshBar()
     }
 
