@@ -16,9 +16,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: yasin-drive-dashboard
-          run-id: 51431502596
+          run-id: 51435432256
           github-token: ${{ github.token }}
           path: apk/new
+      - uses: actions/download-artifact@v4
+        with:
+          name: yasin-drive-dashboard
+          run-id: 51431502596
+          github-token: ${{ github.token }}
+          path: apk/prev
       - uses: actions/download-artifact@v4
         with:
           name: yasin-drive-dashboard-test
@@ -28,7 +34,7 @@ jobs:
       - name: Manifest and signature
         run: |
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          for f in apk/new/app-debug.apk apk/old/app-debug.apk; do
+          for f in apk/new/app-debug.apk apk/prev/app-debug.apk; do
             echo "== $f"; sha256sum "$f"
             "$tools/aapt2" dump badging "$f" | grep -E "^package|sdkVersion|targetSdk|testOnly|debuggable|native-code"
             "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$f" | grep -E "E: |testOnly|sharedUserId|exported|authorities|name\(" | head -60
