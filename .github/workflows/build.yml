@@ -43,7 +43,8 @@ jobs:
       - name: Emulator tests and screenshot
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: 36
+          target: google_apis
           arch: x86_64
           profile: pixel_6
           script: ./gradlew --no-daemon :app:connectedDebugAndroidTest && bash .github/screenshot.sh
