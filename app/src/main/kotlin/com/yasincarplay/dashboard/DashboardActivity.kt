@@ -16,6 +16,8 @@ import android.graphics.drawable.ColorDrawable
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.Uri
+import android.util.LruCache
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -57,8 +59,6 @@ import com.yasincarplay.dashboard.Cockpit.metalBar
 import com.yasincarplay.dashboard.Cockpit.metalButton
 import com.yasincarplay.dashboard.Cockpit.panel
 import com.yasincarplay.dashboard.Cockpit.text
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.Executors
 
 /** Phone cockpit: menu on the left, media in the middle, speed on the right, controls below. */
@@ -69,7 +69,8 @@ class DashboardActivity : Activity() {
         val detail: String,
         val open: () -> Unit,
         val star: (() -> Unit)? = null,
-        val starred: () -> Boolean = { false }
+        val starred: () -> Boolean = { false },
+        val art: Uri? = null
     )
 
     private lateinit var store: Store
@@ -88,8 +89,9 @@ class DashboardActivity : Activity() {
     private val menuKeys = mutableMapOf<String, View>()
     private var rows: List<Row> = emptyList()
     private val adapter = Rows()
-    private var artAddress = ""
-    private val artExecutor = Executors.newSingleThreadExecutor()
+    private var artAddress: Uri? = null
+    private val artExecutor = Executors.newFixedThreadPool(4)
+    private val pictures = LruCache<Uri, Bitmap>(120)
     private var carType: androidx.lifecycle.LiveData<Int>? = null
     private val carObserver = Observer<Int> {
         carLabel.text = if (it == CarConnection.CONNECTION_TYPE_PROJECTION) "● Android Auto bağlı" else "○ Android Auto yok"
@@ -261,6 +263,7 @@ class DashboardActivity : Activity() {
             Triple("RADYO", R.drawable.ic_radio, ::showStations),
             Triple("PODCAST", R.drawable.ic_podcast, ::showPodcasts),
             Triple("FAVORİLER", R.drawable.ic_star, ::showFavorites),
+            Triple("SON DİNLENEN", R.drawable.ic_history, ::showRecents),
             Triple("SPOTIFY", R.drawable.ic_note, { openExternal(ExternalMedia.SPOTIFY) }),
             Triple("YOUTUBE MUSIC", R.drawable.ic_video, { openExternal(ExternalMedia.YOUTUBE_MUSIC) }),
             Triple("ASİSTAN", R.drawable.ic_mic, ::openAssistant),
@@ -444,13 +447,17 @@ class DashboardActivity : Activity() {
         override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
             val view = recycled as? LinearLayout ?: newRow()
             val row = rows[position]
-            val texts = view.getChildAt(0) as LinearLayout
+            (view.getChildAt(0) as ImageView).apply {
+                visibility = if (row.art == null) View.GONE else View.VISIBLE
+                loadPicture(this, row.art)
+            }
+            val texts = view.getChildAt(1) as LinearLayout
             (texts.getChildAt(0) as TextView).text = row.title
             (texts.getChildAt(1) as TextView).apply {
                 text = row.detail
                 visibility = if (row.detail.isBlank()) View.GONE else View.VISIBLE
             }
-            (view.getChildAt(1) as ImageButton).apply {
+            (view.getChildAt(2) as ImageButton).apply {
                 visibility = if (row.star == null) View.GONE else View.VISIBLE
                 setImageResource(if (row.starred()) R.drawable.ic_star else R.drawable.ic_star_outline)
                 imageTintList = ColorStateList.valueOf(if (row.starred()) Cockpit.red else Cockpit.metal)
@@ -463,6 +470,11 @@ class DashboardActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(54)
             descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            addView(ImageView(context).apply {
+                background = panel(8)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+            }, LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(10) })
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(text(16f, Color.WHITE))
@@ -500,7 +512,7 @@ class DashboardActivity : Activity() {
         Row(track.title, track.subtitle, { play(tracks, index) }, {
             store.toggleFavorite(track)
             changed()
-        }, { store.isFavorite(track) })
+        }, { store.isFavorite(track) }, Art.uri(track.art, track.id.startsWith("pod:")))
     }
 
     private fun showTracks(title: String, hint: String, tracks: List<Track>) {
@@ -527,6 +539,13 @@ class DashboardActivity : Activity() {
             trackRows(favorites, ::showFavorites))
     }
 
+    private fun showRecents() {
+        request++
+        search.visibility = View.GONE
+        val recents = store.recents()
+        showTracks("Son Dinlenen", if (recents.isEmpty()) "Henüz bir şey çalınmadı" else "${recents.size} kayıt", recents)
+    }
+
     private fun showPodcasts() {
         request++
         podcastMode = true
@@ -542,7 +561,7 @@ class DashboardActivity : Activity() {
         Row(podcast.title, "", { showEpisodes(podcast) }, {
             toast(if (store.togglePodcast(podcast)) "Abone olundu" else "Abonelik kaldırıldı")
             changed()
-        }, { store.podcasts().any { it.feedUrl == podcast.feedUrl } })
+        }, { store.podcasts().any { it.feedUrl == podcast.feedUrl } }, Art.uri(podcast.art, true))
     }
 
     private fun showPodcastResults(title: String, hint: String, podcasts: List<Podcast>) {
@@ -568,7 +587,7 @@ class DashboardActivity : Activity() {
                 showSettings()
             }),
             Row("Konum izni", "Hız göstergesi için", {
-                startSafely(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.fromParts("package", packageName, null)))
+                startSafely(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
             }),
             Row("Spotify / YouTube Music kontrolü", "Bildirim erişimi ayarını açar", {
                 startSafely(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -643,52 +662,51 @@ class DashboardActivity : Activity() {
     private fun refreshBar() {
         val pkg = external
         val playing: Boolean
-        var address = ""
+        var address: Uri? = null
+        var cover: Bitmap? = null
         if (pkg != null) {
             val other = ExternalMedia.controller(this, pkg)
             nowPlaying.text = other?.let { ExternalMedia.describe(it) }?.ifEmpty { null } ?: "Harici uygulama"
             nowDetail.text = if (pkg == ExternalMedia.SPOTIFY) "Spotify" else "YouTube Music"
             playing = other != null && ExternalMedia.isPlaying(other)
+            cover = other?.let { ExternalMedia.cover(it) }
         } else {
             val metadata = controller?.mediaMetadata
             nowPlaying.text = metadata?.title?.toString()?.ifBlank { null } ?: "Bir istasyon veya bölüm seçin"
             nowDetail.text = if (controller?.playbackState == Player.STATE_BUFFERING) "Bağlanıyor…"
             else metadata?.artist?.toString().orEmpty()
             playing = controller?.isPlaying == true
-            address = metadata?.artworkUri?.toString().orEmpty()
+            address = metadata?.artworkUri
         }
         playButton.setImageResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play)
         val track = if (pkg == null) controller?.currentMediaItem?.toTrack() else null
         val saved = track != null && store.isFavorite(track)
         favoriteButton.setImageResource(if (saved) R.drawable.ic_star else R.drawable.ic_star_outline)
         favoriteButton.imageTintList = ColorStateList.valueOf(if (saved) Cockpit.red else Color.WHITE)
-        showArtwork(address)
-    }
-
-    /** Station logo or podcast cover; the radio icon stands in when there is none. */
-    private fun showArtwork(address: String) {
-        if (address == artAddress) return
-        artAddress = address
-        artwork.setImageResource(R.drawable.ic_radio)
-        if (!address.startsWith("http")) return
-        artExecutor.execute {
-            val bitmap = runCatching { download(address) }.getOrNull() ?: return@execute
-            handler.post { if (address == artAddress) artwork.setImageBitmap(bitmap) }
+        if (cover != null) {
+            artAddress = null
+            artwork.tag = null
+            artwork.setImageBitmap(cover)
+        } else if (address != artAddress || artwork.drawable == null) {
+            artAddress = address
+            loadPicture(artwork, address ?: Art.uri("", false))
         }
     }
 
-    private fun download(address: String): Bitmap? {
-        val connection = URL(address).openConnection() as HttpURLConnection
-        connection.connectTimeout = 8_000
-        connection.readTimeout = 8_000
-        return try {
-            val bytes = connection.inputStream.use { it.readBytes() }
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            val options = BitmapFactory.Options().apply { inSampleSize = maxOf(1, bounds.outWidth / 256) }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-        } finally {
-            connection.disconnect()
+    /** Station logos and covers come from the same cache the car reads. */
+    private fun loadPicture(view: ImageView, address: Uri?) {
+        view.tag = address
+        val known = address?.let { pictures.get(it) }
+        view.setImageBitmap(known)
+        if (address == null || known != null || artExecutor.isShutdown) return
+        artExecutor.execute {
+            val bitmap = runCatching {
+                contentResolver.openInputStream(address)?.use { BitmapFactory.decodeStream(it) }
+            }.getOrNull() ?: return@execute
+            handler.post {
+                pictures.put(address, bitmap)
+                if (view.tag == address) view.setImageBitmap(bitmap)
+            }
         }
     }
 

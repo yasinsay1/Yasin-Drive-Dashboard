@@ -2,6 +2,7 @@ package com.yasincarplay.dashboard
 
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
@@ -29,6 +30,10 @@ object ExternalMedia {
         val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
         val artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty()
         return listOf(title, artist).filter { it.isNotBlank() }.joinToString(" • ")
+    }
+
+    fun cover(controller: MediaController): Bitmap? = controller.metadata?.let {
+        it.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART) ?: it.getBitmap(MediaMetadata.METADATA_KEY_ART)
     }
 
     fun isPlaying(controller: MediaController) = controller.playbackState?.state == PlaybackState.STATE_PLAYING

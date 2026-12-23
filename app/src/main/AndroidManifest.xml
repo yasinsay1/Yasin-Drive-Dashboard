@@ -29,6 +29,17 @@
             android:name="com.google.android.gms.car.application"
             android:resource="@xml/automotive_app_desc" />
 
+        <!-- Red accent for the screens Android Auto draws for this app. -->
+        <meta-data
+            android:name="com.google.android.gms.car.application.theme"
+            android:resource="@style/CarTheme" />
+
+        <!-- Exported so the car can read station logos and podcast covers; read only. -->
+        <provider
+            android:name=".ArtworkProvider"
+            android:authorities="com.yasincarplay.drive.art"
+            android:exported="true" />
+
         <activity
             android:name=".DashboardActivity"
             android:launchMode="singleTop"

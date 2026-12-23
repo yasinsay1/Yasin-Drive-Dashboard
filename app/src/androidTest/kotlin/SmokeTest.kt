@@ -1,4 +1,11 @@
 import android.content.ComponentName
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import androidx.media3.session.MediaConstants
+import java.util.concurrent.atomic.AtomicInteger
 import android.graphics.Rect
 import android.media.browse.MediaBrowser
 import android.media.session.MediaController
@@ -44,11 +51,17 @@ class SmokeTest {
     private lateinit var browser: MediaBrowser
     private lateinit var controller: MediaController
     private lateinit var server: ServerSocket
-    private val wav = wav(seconds = 30)
+    private val wav = wav(seconds = 120)
+    private val png = ByteArrayOutputStream().also {
+        Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.GREEN) }
+            .compress(Bitmap.CompressFormat.PNG, 100, it)
+    }.toByteArray()
+    private val failures = AtomicInteger()
 
     @Before
     fun setUp() {
         context.getSharedPreferences("library", 0).edit().clear().commit()
+        failures.set(0)
         server = ServerSocket(0, 20, InetAddress.getByName("127.0.0.1"))
         thread(isDaemon = true) { serve() }
         val connected = CountDownLatch(1)
@@ -73,8 +86,9 @@ class SmokeTest {
     }
 
     @Test
-    fun rootHasTheThreeCarCategories() {
-        assertEquals(listOf("Radyo", "Podcast", "Favoriler"), children(browser.root).map { it.description.title.toString() })
+    fun rootHasTheFourCarTabs() {
+        assertEquals(listOf("Radyo", "Podcast", "Favoriler", "Son Dinlenen"), children(browser.root).map { it.description.title.toString() })
+        children(browser.root).forEach { assertEquals("android.resource", it.description.iconUri?.scheme) }
     }
 
     @Test
@@ -125,6 +139,91 @@ class SmokeTest {
         await("position advances") { controller.playbackState!!.position > 0 }
     }
 
+    /** The car only accepts local artwork addresses and loads them itself. */
+    @Test
+    fun artworkIsServedLocally() {
+        val logo = "http://127.0.0.1:${server.localPort}/logo.png"
+        val missing = "http://127.0.0.1:${server.localPort}/missing.png"
+        Store(context).toggleFavorite(Track("radio:a", "Logolu", "test", "file:///a", logo))
+        Store(context).toggleFavorite(Track("radio:b", "Bozuk", "test", "file:///b", missing))
+        Store(context).toggleFavorite(Track("radio:c", "Logosuz", "test", "file:///c"))
+        val items = children(PlaybackService.FAVORITES)
+        val widths = items.map { item ->
+            val uri = item.description.iconUri!!
+            assertEquals("content", uri.scheme)
+            assertEquals("rows must not carry bitmaps", null, item.description.iconBitmap)
+            context.contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it) }.width
+        }
+        // Real logo, then the drawn placeholder for the broken and the absent one.
+        assertEquals(listOf(64, 320, 320), widths)
+    }
+
+    @Test
+    fun recentlyPlayedIsNewestFirst() {
+        seedFavorites("Deneme Bir", "Deneme İki")
+        val items = children(PlaybackService.FAVORITES)
+        controller.transportControls.playFromMediaId(items[0].mediaId, null)
+        awaitPlaying("Deneme Bir")
+        controller.transportControls.skipToNext()
+        awaitPlaying("Deneme İki")
+        await("recents") { Store(context).recents().size == 2 }
+        assertEquals(
+            listOf("Deneme İki", "Deneme Bir"),
+            children(PlaybackService.RECENTS).map { it.description.title.toString() }
+        )
+    }
+
+    @Test
+    fun podcastEpisodeContinuesWhereItStopped() {
+        Store(context).togglePodcast(Podcast("http://127.0.0.1:${server.localPort}/feed.xml", "Deneme Podcast"))
+        val episodes = children(children(PlaybackService.PODCASTS).single().mediaId!!)
+        controller.transportControls.playFromMediaId(episodes[0].mediaId, null)
+        awaitPlaying("Bölüm 1")
+        controller.transportControls.seekTo(60_000)
+        await("seek") { controller.playbackState!!.position >= 60_000 }
+        controller.transportControls.playFromMediaId(episodes[1].mediaId, null)
+        awaitPlaying("Bölüm 2")
+        await("progress saved") { (Store(context).progress(episodes[0].mediaId!!)?.positionMs ?: 0) >= 60_000 }
+        val listed = children(children(PlaybackService.PODCASTS).single().mediaId!!)[0]
+        val fraction = listed.description.extras!!.getDouble(MediaConstants.EXTRAS_KEY_COMPLETION_PERCENTAGE)
+        assertTrue("completion bar $fraction", fraction in 0.45..0.65)
+        controller.transportControls.playFromMediaId(episodes[0].mediaId, null)
+        awaitPlaying("Bölüm 1")
+        await("resumed") { controller.playbackState!!.position >= 59_000 }
+    }
+
+    @Test
+    fun keepsPlayingWithScreenOff() {
+        seedFavorites("Deneme Bir")
+        ActivityScenario.launch(DashboardActivity::class.java).use {
+            controller.transportControls.playFromMediaId(children(PlaybackService.FAVORITES)[0].mediaId, null)
+            awaitPlaying("Deneme Bir")
+        }
+        shell("input keyevent KEYCODE_HOME")
+        shell("input keyevent KEYCODE_SLEEP")
+        try {
+            Thread.sleep(45_000)
+            assertEquals(PlaybackState.STATE_PLAYING, controller.playbackState?.state)
+            val state = controller.playbackState!!
+            val position = state.position + (SystemClock.elapsedRealtime() - state.lastPositionUpdateTime)
+            Log.i("DRIVETEST", "screen off 45 s, position $position ms")
+            assertTrue("position $position", position >= 40_000)
+        } finally {
+            shell("input keyevent KEYCODE_WAKEUP")
+        }
+    }
+
+    /** A stream that is unreachable for a while starts once the server answers again. */
+    @Test
+    fun reconnectsAfterServerErrors() {
+        failures.set(6)
+        val url = "http://127.0.0.1:${server.localPort}/flaky.wav"
+        Store(context).toggleFavorite(Track("radio:flaky", "Kopan Yayın", "test", url))
+        controller.transportControls.playFromMediaId(children(PlaybackService.FAVORITES)[0].mediaId, null)
+        assertTrue("never recovered", poll(90) { controller.playbackState?.state == PlaybackState.STATE_PLAYING })
+        assertEquals("server errors were not all used", 0, failures.get().coerceAtLeast(0))
+    }
+
     /** Real stations: passes when at least one of the most popular ones starts. */
     @Test
     fun liveRadioPlays() {
@@ -150,7 +249,7 @@ class SmokeTest {
             scenario.onActivity { activity ->
                 val root = activity.window.decorView
                 val density = activity.resources.displayMetrics.density
-                val tags = listOf("RADYO", "PODCAST", "FAVORİLER", "SPOTIFY", "YOUTUBE MUSIC", "ASİSTAN", "AYARLAR")
+                val tags = listOf("RADYO", "PODCAST", "FAVORİLER", "SON DİNLENEN", "SPOTIFY", "YOUTUBE MUSIC", "ASİSTAN", "AYARLAR")
                     .map { "menu:$it" } +
                     listOf("Favori", "Sesi kıs", "Önceki", "Oynat veya duraklat", "Sonraki", "Sesi aç", "speedometer")
                 Log.i("DRIVETEST", "screen ${root.width / density}x${root.height / density} dp")
@@ -179,6 +278,10 @@ class SmokeTest {
                 for (line in 0 until layout.lineCount) assertEquals("menu text cut: ${child.text}", 0, layout.getEllipsisCount(line))
             }
         }
+    }
+
+    private fun shell(command: String) {
+        ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command)).use { it.readBytes() }
     }
 
     private fun seedFavorites(vararg names: String) {
@@ -228,6 +331,12 @@ class SmokeTest {
                     socket.use {
                         val path = it.getInputStream().bufferedReader().readLine().orEmpty().split(" ").getOrElse(1) { "/" }
                         val base = "http://127.0.0.1:${server.localPort}"
+                        val out = it.getOutputStream()
+                        val broken = path.startsWith("/missing") || path.startsWith("/flaky") && failures.getAndDecrement() > 0
+                        if (broken) {
+                            out.write("HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            return@use
+                        }
                         val (type, body) = if (path.startsWith("/feed")) {
                             "application/rss+xml" to (
                                 "<rss><channel><title>Deneme Podcast</title>" +
@@ -235,10 +344,11 @@ class SmokeTest {
                                     "<item><title>Bölüm 2</title><enclosure url=\"$base/2.wav\"/></item>" +
                                     "</channel></rss>"
                                 ).toByteArray()
+                        } else if (path.startsWith("/logo")) {
+                            "image/png" to png
                         } else {
                             "audio/wav" to wav
                         }
-                        val out = it.getOutputStream()
                         out.write("HTTP/1.1 200 OK\r\nContent-Type: $type\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
                         out.write(body)
                     }

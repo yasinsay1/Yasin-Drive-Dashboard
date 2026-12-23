@@ -3,6 +3,7 @@ package com.yasincarplay.dashboard
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.SharedPreferences
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -46,6 +47,29 @@ class PlaybackService : MediaLibraryService() {
     private var retries = 0
     private val favoriteCommand = SessionCommand(COMMAND_FAVORITE, Bundle.EMPTY)
 
+    /** Episode lengths seen while playing; needed after the player has already moved on. */
+    private val durations = HashMap<String, Long>()
+
+    private val progressTick = object : Runnable {
+        override fun run() {
+            saveProgress()
+            handler.postDelayed(this, PROGRESS_MS)
+        }
+    }
+
+    private fun saveProgress() {
+        val id = player.currentMediaItem?.mediaId ?: return
+        val duration = player.duration.takeIf { it != C.TIME_UNSET } ?: return
+        durations[id] = duration
+        saveProgress(id, player.currentPosition, duration)
+    }
+
+    private fun saveProgress(id: String, positionMs: Long, durationMs: Long) {
+        if (id.startsWith("pod:") && positionMs > 0 && durationMs > 0) {
+            store.saveProgress(id, Progress(positionMs, durationMs))
+        }
+    }
+
     private val storeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == "favorites") {
             updateFavoriteButton()
@@ -75,15 +99,43 @@ class PlaybackService : MediaLibraryService() {
                     saveQueue()
                     updateFavoriteButton()
                 }
+                if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_IS_PLAYING_CHANGED) &&
+                    player.isPlaying
+                ) {
+                    player.currentMediaItem?.toTrack()?.let {
+                        store.addRecent(it)
+                        session.notifyChildrenChanged(RECENTS, store.recents().size, null)
+                    }
+                }
                 if (player.playbackState == Player.STATE_READY) retries = 0
             }
 
             override fun onPlayerError(error: PlaybackException) = retry(error)
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                handler.removeCallbacks(progressTick)
+                if (isPlaying) handler.postDelayed(progressTick, PROGRESS_MS) else saveProgress()
+            }
+
+            override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
+                // The position of the episode being left is only available here.
+                val id = old.mediaItem?.mediaId ?: return
+                if (id != new.mediaItem?.mediaId) {
+                    saveProgress(id, old.positionMs, durations[id] ?: 0L)
+                }
+            }
+
+            override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
+                if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK || item == null) return
+                val resume = store.progress(item.mediaId)?.resumeMs ?: 0L
+                if (resume > 0) player.seekTo(resume)
+            }
         })
+        val artwork = CarArtworkLoader(this) { player.currentMediaItem?.mediaMetadata?.artworkUri }
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, DashboardActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
-        session = MediaLibrarySession.Builder(this, player, Callback()).setSessionActivity(open).build()
+        session = MediaLibrarySession.Builder(this, player, Callback()).setSessionActivity(open).setBitmapLoader(artwork).build()
         updateFavoriteButton()
         store.watch(storeListener)
     }
@@ -148,17 +200,26 @@ class PlaybackService : MediaLibraryService() {
         super.onDestroy()
     }
 
+    private fun item(track: Track) = track.toMediaItem(store.progress(track.id))
+
+    private fun icon(name: String) = Uri.parse("android.resource://$packageName/drawable/$name")
+
     private fun children(parentId: String): List<MediaItem>? {
         val items = when {
+            // Android Auto shows at most four root entries, as tabs with these icons.
             parentId == ROOT -> return listOf(
-                folder(RADIO, "Radyo"), folder(PODCASTS, "Podcast", grid = true), folder(FAVORITES, "Favoriler")
+                folder(RADIO, "Radyo", icon("ic_radio")),
+                folder(PODCASTS, "Podcast", icon("ic_podcast"), grid = true),
+                folder(FAVORITES, "Favoriler", icon("ic_star")),
+                folder(RECENTS, "Son Dinlenen", icon("ic_history"))
             )
-            parentId == FAVORITES -> store.favorites().map { it.toMediaItem() }
+            parentId == RECENTS -> store.recents().map { item(it) }
+            parentId == FAVORITES -> store.favorites().map { item(it) }
             parentId == RADIO -> Net.stations().map { it.toMediaItem() }
             // Without subscriptions the car would show an empty screen, so offer some Turkish shows.
             parentId == PODCASTS -> return store.podcasts().ifEmpty { Net.searchPodcasts("türkçe") }
-                .map { folder(FEED + it.feedUrl, it.title, it.art) }
-            parentId.startsWith(FEED) -> Net.feed(parentId.removePrefix(FEED)).second.map { it.toMediaItem() }
+                .map { folder(FEED + it.feedUrl, it.title, Art.uri(it.art, true)) }
+            parentId.startsWith(FEED) -> Net.feed(parentId.removePrefix(FEED)).second.map { item(it) }
             else -> return null
         }
         lists[parentId] = items
@@ -168,7 +229,8 @@ class PlaybackService : MediaLibraryService() {
     /** Looks in the lists already loaded, then reloads: the process may have restarted since browsing. */
     private fun find(mediaId: String): Pair<List<MediaItem>, Int>? {
         fun search(list: List<MediaItem>) = list.indexOfFirst { it.mediaId == mediaId }.takeIf { it >= 0 }?.let { list to it }
-        val saved = listOf(store.favorites(), store.lastQueue().first).map { tracks -> tracks.map { it.toMediaItem() } }
+        val saved = listOf(store.favorites(), store.recents(), store.lastQueue().first)
+            .map { tracks -> tracks.map { it.toMediaItem() } }
         (lists.values + saved).forEach { list -> search(list)?.let { return it } }
         return try {
             if (mediaId.startsWith("radio:")) {
@@ -214,6 +276,14 @@ class PlaybackService : MediaLibraryService() {
         val from = (page.toLong() * pageSize).coerceAtMost(all.size.toLong()).toInt()
         val to = (from.toLong() + pageSize).coerceAtMost(all.size.toLong()).toInt()
         return all.subList(from, to)
+    }
+
+    /** A podcast episode picked again continues where it stopped. */
+    private fun startAt(items: List<MediaItem>, index: Int, positionMs: Long): MediaSession.MediaItemsWithStartPosition {
+        val at = if (index in items.indices) index else 0
+        val start = positionMs.takeIf { it > 0 }
+            ?: items.getOrNull(at)?.let { store.progress(it.mediaId)?.resumeMs }?.takeIf { it > 0 }
+        return MediaSession.MediaItemsWithStartPosition(items, at, start ?: C.TIME_UNSET)
     }
 
     private inner class Callback : MediaLibrarySession.Callback {
@@ -301,7 +371,7 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = executor.submit(Callable {
             val (tracks, index) = store.lastQueue()
             if (tracks.isEmpty()) throw UnsupportedOperationException("Nothing to resume")
-            MediaSession.MediaItemsWithStartPosition(tracks.map { it.toMediaItem() }, index, C.TIME_UNSET)
+            startAt(tracks.map { it.toMediaItem() }, index, C.TIME_UNSET)
         })
 
         override fun onAddMediaItems(
@@ -327,11 +397,11 @@ class PlaybackService : MediaLibraryService() {
                 ?.takeIf { it.requestMetadata.mediaUri == null && it.requestMetadata.searchQuery == null }
             val found = single?.let { find(it.mediaId) }
             if (found != null) {
-                MediaSession.MediaItemsWithStartPosition(found.first, found.second, startPositionMs)
+                startAt(found.first, found.second, startPositionMs)
             } else {
                 val items = mediaItems.flatMap { resolve(it) }
                 if (items.isEmpty()) throw UnsupportedOperationException("Nothing found")
-                MediaSession.MediaItemsWithStartPosition(items, startIndex, startPositionMs)
+                startAt(items, startIndex, startPositionMs)
             }
         })
     }
@@ -341,7 +411,9 @@ class PlaybackService : MediaLibraryService() {
         const val FAVORITES = "favorites"
         const val RADIO = "radio"
         const val PODCASTS = "podcasts"
+        const val RECENTS = "recents"
         const val FEED = "feed:"
+        private const val PROGRESS_MS = 5_000L
         const val COMMAND_FAVORITE = "toggle_favorite"
         private const val SEARCH = "search:"
         private const val MAX_RETRIES = 5

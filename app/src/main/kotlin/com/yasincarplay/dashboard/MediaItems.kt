@@ -8,13 +8,15 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaConstants
 
+private const val ART = "art"
+
 @OptIn(UnstableApi::class)
-fun folder(id: String, title: String, art: String = "", grid: Boolean = false): MediaItem = MediaItem.Builder()
+fun folder(id: String, title: String, art: Uri? = null, grid: Boolean = false): MediaItem = MediaItem.Builder()
     .setMediaId(id)
     .setMediaMetadata(
         MediaMetadata.Builder()
             .setTitle(title)
-            .setArtworkUri(art.takeIf { it.isNotBlank() }?.let(Uri::parse))
+            .setArtworkUri(art)
             .setIsBrowsable(true)
             .setIsPlayable(false)
             .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
@@ -30,27 +32,47 @@ fun folder(id: String, title: String, art: String = "", grid: Boolean = false): 
     )
     .build()
 
-/** The address is repeated in requestMetadata because controllers do not transfer the item URI. */
-fun Track.toMediaItem(): MediaItem = MediaItem.Builder()
-    .setMediaId(id)
-    .setUri(url)
-    .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.parse(url)).build())
-    .setMediaMetadata(
-        MediaMetadata.Builder()
-            .setTitle(title)
-            .setStation(title)
-            .setSubtitle(subtitle)
-            .setArtist(subtitle)
-            .setArtworkUri(art.takeIf { it.isNotBlank() }?.let(Uri::parse))
-            .setIsBrowsable(false)
-            .setIsPlayable(true)
-            .setMediaType(
-                if (id.startsWith("pod:")) MediaMetadata.MEDIA_TYPE_PODCAST_EPISODE
-                else MediaMetadata.MEDIA_TYPE_RADIO_STATION
-            )
-            .build()
-    )
-    .build()
+/**
+ * The address is repeated in requestMetadata because controllers do not transfer the item URI.
+ * [progress] adds the "partly heard" bar the car shows on podcast episodes.
+ */
+@OptIn(UnstableApi::class)
+fun Track.toMediaItem(progress: Progress? = null): MediaItem {
+    val podcast = id.startsWith("pod:")
+    val extras = Bundle().apply {
+        putString(ART, art)
+        if (podcast) {
+            val status = when {
+                progress == null -> MediaConstants.EXTRAS_VALUE_COMPLETION_STATUS_NOT_PLAYED
+                progress.finished -> MediaConstants.EXTRAS_VALUE_COMPLETION_STATUS_FULLY_PLAYED
+                else -> MediaConstants.EXTRAS_VALUE_COMPLETION_STATUS_PARTIALLY_PLAYED
+            }
+            putInt(MediaConstants.EXTRAS_KEY_COMPLETION_STATUS, status)
+            if (progress != null) putDouble(MediaConstants.EXTRAS_KEY_COMPLETION_PERCENTAGE, progress.fraction)
+        }
+    }
+    return MediaItem.Builder()
+        .setMediaId(id)
+        .setUri(url)
+        .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.parse(url)).build())
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle(title)
+                .setStation(title)
+                .setSubtitle(subtitle)
+                .setArtist(subtitle)
+                .setArtworkUri(Art.uri(art, podcast))
+                .setExtras(extras)
+                .setIsBrowsable(false)
+                .setIsPlayable(true)
+                .setMediaType(
+                    if (podcast) MediaMetadata.MEDIA_TYPE_PODCAST_EPISODE
+                    else MediaMetadata.MEDIA_TYPE_RADIO_STATION
+                )
+                .build()
+        )
+        .build()
+}
 
 /** The reverse of [toMediaItem], used for favourites and for resuming. Null without an address. */
 fun MediaItem.toTrack(): Track? {
@@ -60,6 +82,6 @@ fun MediaItem.toTrack(): Track? {
         mediaMetadata.title?.toString().orEmpty(),
         mediaMetadata.subtitle?.toString().orEmpty(),
         url.toString(),
-        mediaMetadata.artworkUri?.toString().orEmpty()
+        mediaMetadata.extras?.getString(ART).orEmpty()
     )
 }

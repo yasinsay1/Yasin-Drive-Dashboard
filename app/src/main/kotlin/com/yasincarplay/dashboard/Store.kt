@@ -19,6 +19,30 @@ class Store(context: Context) {
         prefs.edit().putInt("lastIndex", index).apply()
     }
 
+    /** Newest first. */
+    fun recents(): List<Track> = read("recents", ::track)
+
+    fun addRecent(track: Track) {
+        val list = recents()
+        if (list.firstOrNull()?.id == track.id) return
+        write("recents", (listOf(track) + list.filterNot { it.id == track.id }).take(MAX_RECENTS), ::json)
+    }
+
+    private fun allProgress() = JSONObject(prefs.getString("progress", "{}")!!)
+
+    fun progress(id: String): Progress? =
+        allProgress().optJSONArray(id)?.let { Progress(it.getLong(0), it.getLong(1)) }
+
+    fun saveProgress(id: String, value: Progress) {
+        val all = allProgress()
+        all.remove(id)
+        // Keys keep no order in JSON, so drop arbitrary old entries only when far over the limit.
+        val keys = all.keys().asSequence().toList()
+        keys.take((keys.size - MAX_PROGRESS).coerceAtLeast(0)).forEach { all.remove(it) }
+        all.put(id, JSONArray().put(value.positionMs).put(value.durationMs))
+        prefs.edit().putString("progress", all.toString()).apply()
+    }
+
     var keepScreenOn: Boolean
         get() = prefs.getBoolean("keepScreenOn", true)
         set(value) = prefs.edit().putBoolean("keepScreenOn", value).apply()
@@ -60,6 +84,11 @@ class Store(context: Context) {
             JSONObject().put("feed", it.feedUrl).put("title", it.title).put("art", it.art)
         }
         return !had
+    }
+
+    private companion object {
+        const val MAX_RECENTS = 20
+        const val MAX_PROGRESS = 300
     }
 
     private fun <T> read(key: String, map: (JSONObject) -> T): List<T> {
