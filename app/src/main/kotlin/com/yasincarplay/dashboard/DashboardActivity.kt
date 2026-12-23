@@ -3,6 +3,7 @@ package com.yasincarplay.dashboard
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
@@ -15,6 +16,7 @@ import android.location.LocationManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -29,6 +31,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -63,6 +66,9 @@ class DashboardActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var lastFix = 0L
 
+    /** A "play X" voice request waiting for the player to connect. */
+    private var voiceQuery: String? = null
+
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             if (!location.hasSpeed()) return
@@ -95,6 +101,7 @@ class DashboardActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(buildLayout())
         showStations()
+        readVoiceQuery(intent)
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(
                 arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 1
@@ -116,6 +123,7 @@ class DashboardActivity : Activity() {
                         toast("Yayın açılamadı")
                 })
                 refreshBar()
+                playVoiceQuery()
             }
         }, mainExecutor)
         startGps()
@@ -129,6 +137,31 @@ class DashboardActivity : Activity() {
         controllerFuture = null
         controller = null
         super.onStop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        readVoiceQuery(intent)
+        playVoiceQuery()
+    }
+
+    private fun readVoiceQuery(intent: Intent) {
+        if (intent.action != MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) return
+        voiceQuery = intent.getStringExtra(SearchManager.QUERY).orEmpty()
+    }
+
+    /** The service turns a search query into matching stations. */
+    private fun playVoiceQuery() {
+        val query = voiceQuery ?: return
+        val player = controller ?: return
+        voiceQuery = null
+        external = null
+        val item = MediaItem.Builder()
+            .setRequestMetadata(MediaItem.RequestMetadata.Builder().setSearchQuery(query).build())
+            .build()
+        player.setMediaItem(item)
+        player.prepare()
+        player.play()
     }
 
     override fun onDestroy() {
