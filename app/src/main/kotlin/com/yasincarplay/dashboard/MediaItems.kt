@@ -2,10 +2,13 @@ package com.yasincarplay.dashboard
 
 import android.net.Uri
 import android.os.Bundle
+import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaConstants
 
+@OptIn(UnstableApi::class)
 fun folder(id: String, title: String, art: String = "", grid: Boolean = false): MediaItem = MediaItem.Builder()
     .setMediaId(id)
     .setMediaMetadata(
