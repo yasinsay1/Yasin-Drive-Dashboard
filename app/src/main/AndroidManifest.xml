@@ -48,12 +48,23 @@
         <service
             android:name=".PlaybackService"
             android:exported="true"
+            android:icon="@drawable/ic_launcher"
+            android:label="@string/app_name"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
+
+        <!-- Lets a headset or car "play" button resume the last station after the app was closed. -->
+        <receiver
+            android:name="androidx.media3.session.MediaButtonReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
 
         <!-- Only used to read and control Spotify / YouTube Music sessions; needs user opt-in. -->
         <service
