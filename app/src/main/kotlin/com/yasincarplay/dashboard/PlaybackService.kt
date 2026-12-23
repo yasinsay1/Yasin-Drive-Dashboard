@@ -2,20 +2,29 @@ package com.yasincarplay.dashboard
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.SharedPreferences
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Metadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.extractor.metadata.icy.IcyInfo
+import androidx.media3.session.CommandButton
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import java.util.concurrent.Callable
@@ -33,6 +42,19 @@ class PlaybackService : MediaLibraryService() {
     /** Lists already sent to a browser, so a chosen item can be queued with its neighbours. */
     private val lists = ConcurrentHashMap<String, List<MediaItem>>()
 
+    private val handler = Handler(Looper.getMainLooper())
+    private var retries = 0
+    private val favoriteCommand = SessionCommand(COMMAND_FAVORITE, Bundle.EMPTY)
+
+    private val storeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "favorites") {
+            updateFavoriteButton()
+            session.notifyChildrenChanged(FAVORITES, store.favorites().size, null)
+        } else if (key == "podcasts") {
+            session.notifyChildrenChanged(PODCASTS, store.podcasts().size, null)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         store = Store(this)
@@ -47,11 +69,57 @@ class PlaybackService : MediaLibraryService() {
             .build()
         player.addListener(object : Player.Listener {
             override fun onMetadata(metadata: Metadata) = showSongName(metadata)
+
+            override fun onEvents(player: Player, events: Player.Events) {
+                if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_TIMELINE_CHANGED)) {
+                    saveQueue()
+                    updateFavoriteButton()
+                }
+                if (player.playbackState == Player.STATE_READY) retries = 0
+            }
+
+            override fun onPlayerError(error: PlaybackException) = retry(error)
         })
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, DashboardActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
         session = MediaLibrarySession.Builder(this, player, Callback()).setSessionActivity(open).build()
+        updateFavoriteButton()
+        store.watch(storeListener)
+    }
+
+    /** Live streams drop when the car loses signal; reconnect a few times with growing pauses. */
+    private fun retry(error: PlaybackException) {
+        if (!player.playWhenReady || retries >= MAX_RETRIES) return
+        retries++
+        val live = error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
+        handler.postDelayed({
+            if (player.playWhenReady && player.playbackState == Player.STATE_IDLE) {
+                if (live) player.seekToDefaultPosition()
+                player.prepare()
+            }
+        }, retries * 2_000L)
+    }
+
+    private fun saveQueue() {
+        if (player.mediaItemCount == 0) return
+        val items = (0 until player.mediaItemCount).map { player.getMediaItemAt(it) }
+        val current = items[player.currentMediaItemIndex].mediaId
+        val tracks = items.mapNotNull { it.toTrack() }
+        store.saveLastQueue(tracks, tracks.indexOfFirst { it.id == current }.coerceAtLeast(0))
+    }
+
+    /** The heart button shown next to the transport controls in the car and notification. */
+    private fun updateFavoriteButton() {
+        val track = player.currentMediaItem?.toTrack()
+        val saved = track != null && store.isFavorite(track)
+        val button = CommandButton.Builder(
+            if (saved) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED
+        )
+            .setDisplayName(if (saved) "Favorilerden çıkar" else "Favorilere ekle")
+            .setSessionCommand(favoriteCommand)
+            .build()
+        session.setMediaButtonPreferences(ImmutableList.of(button))
     }
 
     /** Stations that send ICY data get the current song as the subtitle. */
@@ -72,6 +140,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        store.unwatch(storeListener)
         session.release()
         player.release()
         executor.shutdown()
@@ -81,11 +151,13 @@ class PlaybackService : MediaLibraryService() {
     private fun children(parentId: String): List<MediaItem>? {
         val items = when {
             parentId == ROOT -> return listOf(
-                folder(FAVORITES, "Favoriler"), folder(RADIO, "Radyo"), folder(PODCASTS, "Podcast")
+                folder(RADIO, "Radyo"), folder(PODCASTS, "Podcast", grid = true), folder(FAVORITES, "Favoriler")
             )
             parentId == FAVORITES -> store.favorites().map { it.toMediaItem() }
             parentId == RADIO -> Net.stations().map { it.toMediaItem() }
-            parentId == PODCASTS -> return store.podcasts().map { folder(FEED + it.feedUrl, it.title, it.art) }
+            // Without subscriptions the car would show an empty screen, so offer some Turkish shows.
+            parentId == PODCASTS -> return store.podcasts().ifEmpty { Net.searchPodcasts("türkçe") }
+                .map { folder(FEED + it.feedUrl, it.title, it.art) }
             parentId.startsWith(FEED) -> Net.feed(parentId.removePrefix(FEED)).second.map { it.toMediaItem() }
             else -> return null
         }
@@ -93,20 +165,55 @@ class PlaybackService : MediaLibraryService() {
         return items
     }
 
+    /** Looks in the lists already loaded, then reloads: the process may have restarted since browsing. */
     private fun find(mediaId: String): Pair<List<MediaItem>, Int>? {
-        val candidates = lists.values + listOf(store.favorites().map { it.toMediaItem() })
-        for (list in candidates) {
-            val index = list.indexOfFirst { it.mediaId == mediaId }
-            if (index >= 0) return list to index
+        fun search(list: List<MediaItem>) = list.indexOfFirst { it.mediaId == mediaId }.takeIf { it >= 0 }?.let { list to it }
+        val saved = listOf(store.favorites(), store.lastQueue().first).map { tracks -> tracks.map { it.toMediaItem() } }
+        (lists.values + saved).forEach { list -> search(list)?.let { return it } }
+        return try {
+            if (mediaId.startsWith("radio:")) {
+                search(children(RADIO).orEmpty())
+            } else {
+                store.podcasts().firstNotNullOfOrNull { search(children(FEED + it.feedUrl).orEmpty()) }
+            }
+        } catch (_: Exception) {
+            null
         }
-        return null
+    }
+
+    /** What to play for a spoken request. */
+    private fun voiceResults(raw: String): List<Track> {
+        val query = parseVoiceQuery(raw)
+        fun matches(name: String) = name.contains(query.term, ignoreCase = true)
+        return when (query.kind) {
+            VoiceKind.ANYTHING -> {
+                val (last, index) = store.lastQueue()
+                if (last.isNotEmpty()) last.drop(index) + last.take(index)
+                else store.favorites().ifEmpty { Net.stations() }
+            }
+            VoiceKind.FAVORITES -> store.favorites().let { all -> all.filter { matches(it.title) }.ifEmpty { all } }
+            VoiceKind.PODCAST -> {
+                val show = store.podcasts().firstOrNull { matches(it.title) }
+                    ?: Net.searchPodcasts(query.term.ifEmpty { "türkçe" }).firstOrNull()
+                show?.let { Net.feed(it.feedUrl).second }.orEmpty()
+            }
+            VoiceKind.RADIO -> store.favorites().filter { matches(it.title) }
+                .ifEmpty { Net.stations(query.term) }
+                .ifEmpty { Net.stations(raw.trim()) }
+        }
     }
 
     /** Turns what a controller sent (an id, an address or a voice query) into playable items. */
     private fun resolve(item: MediaItem): List<MediaItem> {
         item.requestMetadata.mediaUri?.let { return listOf(item.buildUpon().setUri(it).build()) }
-        item.requestMetadata.searchQuery?.let { query -> return Net.stations(query).map { it.toMediaItem() } }
+        item.requestMetadata.searchQuery?.let { query -> return voiceResults(query).map { it.toMediaItem() } }
         return find(item.mediaId)?.let { listOf(it.first[it.second]) } ?: emptyList()
+    }
+
+    private fun page(all: List<MediaItem>, page: Int, pageSize: Int): List<MediaItem> {
+        val from = (page.toLong() * pageSize).coerceAtMost(all.size.toLong()).toInt()
+        val to = (from.toLong() + pageSize).coerceAtMost(all.size.toLong()).toInt()
+        return all.subList(from, to)
     }
 
     private inner class Callback : MediaLibrarySession.Callback {
@@ -115,7 +222,7 @@ class PlaybackService : MediaLibraryService() {
             browser: MediaSession.ControllerInfo,
             params: LibraryParams?
         ): ListenableFuture<LibraryResult<MediaItem>> =
-            com.google.common.util.concurrent.Futures.immediateFuture(
+            Futures.immediateFuture(
                 LibraryResult.ofItem(folder(ROOT, "Yasin Drive"), params)
             )
 
@@ -132,13 +239,69 @@ class PlaybackService : MediaLibraryService() {
                 if (all == null) {
                     LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
                 } else {
-                    val from = (page.toLong() * pageSize).coerceAtMost(all.size.toLong()).toInt()
-                    val to = (from.toLong() + pageSize).coerceAtMost(all.size.toLong()).toInt()
-                    LibraryResult.ofItemList(all.subList(from, to), params)
+                    LibraryResult.ofItemList(page(all, page, pageSize), params)
                 }
             } catch (e: Exception) {
                 LibraryResult.ofError(SessionError.ERROR_IO)
             }
+        })
+
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+            .setAvailableSessionCommands(
+                MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
+                    .add(favoriteCommand).build()
+            )
+            .build()
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle
+        ): ListenableFuture<SessionResult> {
+            val track = player.currentMediaItem?.toTrack()
+            if (customCommand.customAction != COMMAND_FAVORITE || track == null) {
+                return Futures.immediateFuture(SessionResult(SessionError.ERROR_BAD_VALUE))
+            }
+            store.toggleFavorite(track)
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+
+        override fun onSearch(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<Void>> {
+            executor.execute {
+                val found = runCatching { voiceResults(query).map { it.toMediaItem() } }.getOrDefault(emptyList())
+                lists[SEARCH + query] = found
+                session.notifySearchResultChanged(browser, query, found.size, params)
+            }
+            return Futures.immediateFuture(LibraryResult.ofVoid(params))
+        }
+
+        override fun onGetSearchResult(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = Futures.immediateFuture(
+            LibraryResult.ofItemList(page(lists[SEARCH + query].orEmpty(), page, pageSize), params)
+        )
+
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = executor.submit(Callable {
+            val (tracks, index) = store.lastQueue()
+            if (tracks.isEmpty()) throw UnsupportedOperationException("Nothing to resume")
+            MediaSession.MediaItemsWithStartPosition(tracks.map { it.toMediaItem() }, index, C.TIME_UNSET)
         })
 
         override fun onAddMediaItems(
@@ -146,7 +309,10 @@ class PlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
             mediaItems: MutableList<MediaItem>
         ): ListenableFuture<MutableList<MediaItem>> = executor.submit(Callable {
-            mediaItems.flatMap { resolve(it) }.toMutableList()
+            val items = mediaItems.flatMap { resolve(it) }
+            // Failing leaves the current playback alone; an empty list would clear it.
+            if (items.isEmpty()) throw UnsupportedOperationException("Nothing found")
+            items.toMutableList()
         })
 
         override fun onSetMediaItems(
@@ -163,7 +329,9 @@ class PlaybackService : MediaLibraryService() {
             if (found != null) {
                 MediaSession.MediaItemsWithStartPosition(found.first, found.second, startPositionMs)
             } else {
-                MediaSession.MediaItemsWithStartPosition(mediaItems.flatMap { resolve(it) }, startIndex, startPositionMs)
+                val items = mediaItems.flatMap { resolve(it) }
+                if (items.isEmpty()) throw UnsupportedOperationException("Nothing found")
+                MediaSession.MediaItemsWithStartPosition(items, startIndex, startPositionMs)
             }
         })
     }
@@ -174,5 +342,8 @@ class PlaybackService : MediaLibraryService() {
         const val RADIO = "radio"
         const val PODCASTS = "podcasts"
         const val FEED = "feed:"
+        const val COMMAND_FAVORITE = "toggle_favorite"
+        private const val SEARCH = "search:"
+        private const val MAX_RETRIES = 5
     }
 }
