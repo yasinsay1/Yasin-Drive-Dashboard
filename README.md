@@ -21,3 +21,7 @@ Stations: [Radio Browser](https://www.radio-browser.info). Podcast search: Apple
 No account or key is needed.
 
 The Gradle wrapper files are from the Gradle project (Apache-2.0).
+
+## Kurulum notu
+
+"Uygulama yüklenmedi" hatası alırsanız önce telefondaki eski Yasin Drive Dashboard sürümünü kaldırın: farklı anahtarla imzalanmış aynı paket, güncellemeyi engeller.
